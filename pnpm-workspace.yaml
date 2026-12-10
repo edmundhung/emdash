@@ -116,6 +116,9 @@ catalog:
   "@codemirror/language": ^6.12.4
   "@codemirror/state": ^6.7.1
   "@codemirror/view": ^6.43.8
+  "@conform-to/dom": ^1.21.4
+  "@conform-to/react": ^1.21.4
+  "@conform-to/zod": ^1.21.4
   "@iconify-json/ph": ^1.2.2
   "@lezer/highlight": ^1.2.3
   "@lingui/babel-plugin-lingui-macro": ^5.9.4
