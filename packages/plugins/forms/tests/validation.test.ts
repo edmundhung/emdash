@@ -151,3 +151,32 @@ describe("validateSubmission file fields", () => {
 		expect(result.errors).toEqual([{ field: "attachment", message: "Attachment is required" }]);
 	});
 });
+
+describe("validateSubmission pattern", () => {
+	const codeField = {
+		id: "code",
+		type: "text" as const,
+		label: "Code",
+		name: "code",
+		required: true,
+		width: "full" as const,
+		validation: { pattern: "[0-9]{3}" },
+	};
+
+	it("accepts a value the whole of which matches, as the browser does", () => {
+		const result = validateSubmission([codeField], { code: "123" });
+		expect(result).toEqual({ valid: true, errors: [], data: { code: "123" } });
+	});
+
+	it("rejects a value that only contains a match, as the browser does", () => {
+		const result = validateSubmission([codeField], { code: "abc123def" });
+		expect(result.errors).toEqual([{ field: "code", message: "Code has an invalid format" }]);
+	});
+
+	it("ignores a pattern the browser can't compile", () => {
+		const result = validateSubmission([{ ...codeField, validation: { pattern: "[a-z-]+" } }], {
+			code: "anything goes",
+		});
+		expect(result.valid).toBe(true);
+	});
+});
