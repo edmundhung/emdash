@@ -513,6 +513,28 @@ describe("Redirects", () => {
 		await expect.element(dialog.getByText(TAKEN_SOURCE)).not.toBeInTheDocument();
 	});
 
+	it("shows the server's issue with a path on that path's field", async () => {
+		vi.mocked(createRedirect).mockRejectedValue(
+			new ApiResponseError(400, "VALIDATION_ERROR", "Invalid request data", {
+				issues: [{ path: "destination", message: "URL must not contain newline characters" }],
+			}),
+		);
+		const screen = await render(<Redirects />);
+		const dialog = await openNewRedirect(screen);
+		const destination = dialog.getByRole("textbox", { name: "Destination path" });
+
+		await dialog.getByRole("textbox", { name: "Source path" }).fill("/old-page");
+		await destination.fill("/new-page");
+		await dialog.getByRole("button", { name: "Create" }).click();
+
+		await expect
+			.element(destination)
+			.toHaveAccessibleDescription("URL must not contain newline characters");
+		await expect.element(destination).toHaveAttribute("aria-invalid", "true");
+		await expect.element(destination).toHaveFocus();
+		expect(dialog.getByText("Invalid request data").query()).toBeNull();
+	});
+
 	it("reports a refused source in the banner when the source changed during the save", async () => {
 		const created = deferred<Redirect>();
 		vi.mocked(createRedirect).mockReturnValue(created.promise);

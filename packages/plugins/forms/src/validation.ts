@@ -6,7 +6,10 @@
  * validation is authoritative — never trust the client.
  */
 
-import type { FieldType, FormField } from "./types.js";
+import { configureCoercion, formatResult } from "@conform-to/zod/v4/future";
+import { z } from "zod";
+
+import type { FormField } from "./types.js";
 
 export interface ValidationError {
 	field: string;
@@ -25,6 +28,101 @@ const URL_RE = /^https?:\/\/.+/;
 const TEL_RE = /^[+(\d][\d\s()-]*$/;
 
 /**
+ * Submitted values arrive as strings: trim them, treat blank answers as missing,
+ * and read a checkbox's `on` (or `true` / `1`) as checked.
+ */
+const { coerceFormValue } = configureCoercion({
+	stripEmptyString: (value) => {
+		const trimmed = value.trim();
+		return trimmed === "" ? undefined : trimmed;
+	},
+	type: { boolean: (text) => text === "on" || text === "true" || text === "1" },
+});
+
+/**
+ * The `pattern` attribute as the browser applies it: the whole value must
+ * match, and a pattern the browser can't compile is ignored.
+ */
+function htmlPattern(pattern: string): RegExp | null {
+	try {
+		return new RegExp(`^(?:${pattern})$`, "v");
+	} catch {
+		return null;
+	}
+}
+
+/** One field's rules, matching what the browser checks from the rendered attributes. */
+function fieldSchema(field: FormField): z.ZodType {
+	const { label, validation: rules } = field;
+	// A missing answer fails as required; any other value of the wrong shape is invalid.
+	const missing =
+		(otherwise: string) =>
+		(issue: { input: unknown }): string =>
+			issue.input === undefined ? `${label} is required` : otherwise;
+	const options = field.options ? new Set(field.options.map((o) => o.value)) : null;
+
+	let schema: z.ZodType;
+	switch (field.type) {
+		case "checkbox":
+			schema = z.boolean({ error: missing(`${label} has an invalid value`) });
+			break;
+		case "number": {
+			let number = z.number({ error: missing(`${label} must be a number`) });
+			if (rules?.min !== undefined)
+				number = number.min(rules.min, `${label} must be at least ${rules.min}`);
+			if (rules?.max !== undefined)
+				number = number.max(rules.max, `${label} must be at most ${rules.max}`);
+			schema = number;
+			break;
+		}
+		case "checkbox-group":
+			schema = z
+				.array(z.string(), { error: missing(`${label} has an invalid value`) })
+				.refine((values) => !options || values.every((v) => options.has(v)), {
+					error: `${label} contains an invalid selection`,
+				});
+			break;
+		default: {
+			let text = z.string({ error: missing(`${label} has an invalid value`) });
+			// The type check comes first; a value of the wrong type reports nothing else.
+			const typeCheck = { abort: true } as const;
+			if (field.type === "email") {
+				text = text.regex(EMAIL_RE, {
+					error: `${label} must be a valid email address`,
+					...typeCheck,
+				});
+			} else if (field.type === "url") {
+				text = text.regex(URL_RE, { error: `${label} must be a valid URL`, ...typeCheck });
+			} else if (field.type === "tel") {
+				text = text.regex(TEL_RE, { error: `${label} must be a valid phone number`, ...typeCheck });
+			} else if (field.type === "date") {
+				text = text.refine((v) => !Number.isNaN(Date.parse(v)), {
+					error: `${label} must be a valid date`,
+					...typeCheck,
+				});
+			} else if ((field.type === "select" || field.type === "radio") && options) {
+				text = text.refine((v) => options.has(v), {
+					error: `${label} has an invalid selection`,
+					...typeCheck,
+				});
+			}
+			if (rules?.minLength !== undefined) {
+				text = text.min(rules.minLength, `${label} must be at least ${rules.minLength} characters`);
+			}
+			if (rules?.maxLength !== undefined) {
+				text = text.max(rules.maxLength, `${label} must be at most ${rules.maxLength} characters`);
+			}
+			const pattern = rules?.pattern ? htmlPattern(rules.pattern) : null;
+			if (pattern) {
+				text = text.regex(pattern, rules?.patternMessage || `${label} has an invalid format`);
+			}
+			schema = text;
+		}
+	}
+	return field.required ? schema : schema.optional();
+}
+
+/**
  * Validate submission data against form field definitions.
  *
  * Returns sanitized data with proper type coercion and all validation
@@ -37,164 +135,35 @@ export function validateSubmission(
 	data: Record<string, unknown>,
 	fileFieldNames: ReadonlySet<string> = new Set(),
 ): ValidationResult {
+	const visible = fields.filter((f) => !f.condition || evaluateCondition(f.condition, data));
+	const schema = coerceFormValue(
+		z.object(
+			Object.fromEntries(
+				visible.filter((f) => f.type !== "file").map((f) => [f.name, fieldSchema(f)]),
+			),
+		),
+	);
+	const result = schema.safeParse(data);
+	const fieldErrors = formatResult(result)?.fieldErrors ?? {};
+
 	const errors: ValidationError[] = [];
-	const validated: Record<string, unknown> = {};
-
-	for (const field of fields) {
-		// Skip conditionally hidden fields
-		if (field.condition && !evaluateCondition(field.condition, data)) {
-			continue;
-		}
-
+	for (const field of visible) {
 		if (field.type === "file") {
 			if (field.required && !fileFieldNames.has(field.name)) {
 				errors.push({ field: field.name, message: `${field.label} is required` });
 			}
 			continue;
 		}
-
-		const raw = data[field.name];
-		const value = typeof raw === "string" ? raw.trim() : raw;
-		const isEmpty = value === undefined || value === null || value === "";
-
-		// Required check
-		if (field.required && isEmpty) {
-			errors.push({ field: field.name, message: `${field.label} is required` });
-			continue;
-		}
-
-		// Skip further validation if empty and not required
-		if (isEmpty) {
-			continue;
-		}
-
-		// Type-specific validation
-		const typeError = validateFieldType(field, value);
-		if (typeError) {
-			errors.push({ field: field.name, message: typeError });
-			continue;
-		}
-
-		// Validation rules
-		const ruleErrors = validateFieldRules(field, value);
-		for (const msg of ruleErrors) {
-			errors.push({ field: field.name, message: msg });
-		}
-
-		if (ruleErrors.length === 0) {
-			validated[field.name] = coerceValue(field.type, value);
+		for (const message of fieldErrors[field.name] ?? []) {
+			errors.push({ field: field.name, message });
 		}
 	}
 
-	return { valid: errors.length === 0, errors, data: validated };
-}
-
-function validateFieldType(field: FormField, value: unknown): string | null {
-	const stringList =
-		field.type === "checkbox-group" &&
-		Array.isArray(value) &&
-		value.every((v) => typeof v === "string");
-	if (
-		typeof value !== "string" &&
-		!stringList &&
-		field.type !== "checkbox" &&
-		field.type !== "number"
-	) {
-		return `${field.label} has an invalid value`;
-	}
-
-	const strValue = String(value);
-
-	switch (field.type) {
-		case "email":
-			if (!EMAIL_RE.test(strValue)) return `${field.label} must be a valid email address`;
-			break;
-		case "url":
-			if (!URL_RE.test(strValue)) return `${field.label} must be a valid URL`;
-			break;
-		case "tel":
-			if (!TEL_RE.test(strValue)) return `${field.label} must be a valid phone number`;
-			break;
-		case "number": {
-			const num = Number(value);
-			if (Number.isNaN(num)) return `${field.label} must be a number`;
-			break;
-		}
-		case "date":
-			if (Number.isNaN(Date.parse(strValue))) return `${field.label} must be a valid date`;
-			break;
-		case "select":
-		case "radio":
-			if (field.options && !field.options.some((o) => o.value === strValue)) {
-				return `${field.label} has an invalid selection`;
-			}
-			break;
-		case "checkbox-group": {
-			const values = Array.isArray(value) ? value : [value];
-			if (field.options) {
-				const validValues = new Set(field.options.map((o) => o.value));
-				for (const v of values) {
-					if (!validValues.has(String(v))) {
-						return `${field.label} contains an invalid selection`;
-					}
-				}
-			}
-			break;
-		}
-	}
-
-	return null;
-}
-
-function validateFieldRules(field: FormField, value: unknown): string[] {
-	const errors: string[] = [];
-	const v = field.validation;
-	if (!v) return errors;
-
-	const strValue = String(value);
-
-	if (v.minLength !== undefined && strValue.length < v.minLength) {
-		errors.push(`${field.label} must be at least ${v.minLength} characters`);
-	}
-	if (v.maxLength !== undefined && strValue.length > v.maxLength) {
-		errors.push(`${field.label} must be at most ${v.maxLength} characters`);
-	}
-
-	if (field.type === "number") {
-		const num = Number(value);
-		if (v.min !== undefined && num < v.min) {
-			errors.push(`${field.label} must be at least ${v.min}`);
-		}
-		if (v.max !== undefined && num > v.max) {
-			errors.push(`${field.label} must be at most ${v.max}`);
-		}
-	}
-
-	if (v.pattern) {
-		try {
-			const re = new RegExp(v.pattern);
-			if (!re.test(strValue)) {
-				errors.push(v.patternMessage || `${field.label} has an invalid format`);
-			}
-		} catch {
-			// Invalid regex in config — skip pattern check
-		}
-	}
-
-	return errors;
-}
-
-function coerceValue(type: FieldType, value: unknown): unknown {
-	switch (type) {
-		case "number":
-			return Number(value);
-		case "checkbox":
-			return value === "on" || value === "true" || value === "1" || value === true;
-		case "checkbox-group":
-			return Array.isArray(value) ? value : [value];
-		default:
-			return typeof value === "string" ? value.trim() : value;
-	}
+	if (!result.success || errors.length > 0) return { valid: false, errors, data: {} };
+	const values = Object.entries(result.data as Record<string, unknown>).filter(
+		([, value]) => value !== undefined,
+	);
+	return { valid: true, errors: [], data: Object.fromEntries(values) };
 }
 
 export function evaluateCondition(

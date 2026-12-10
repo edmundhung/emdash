@@ -9,6 +9,13 @@ import {
 	Switch,
 	useKumoToastManager,
 } from "@cloudflare/kumo";
+import {
+	isDirty,
+	PreserveBoundary,
+	useControl,
+	useForm,
+	useFormData,
+} from "@conform-to/react/future";
 import type { MessageDescriptor } from "@lingui/core";
 import { msg, plural } from "@lingui/core/macro";
 import { Trans, useLingui } from "@lingui/react/macro";
@@ -23,7 +30,7 @@ import {
 } from "@phosphor-icons/react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import { ApiResponseError, fetchManifest } from "../lib/api/client.js";
 import {
@@ -41,11 +48,14 @@ import type {
 	UpdateRedirectInput,
 } from "../lib/api/redirects.js";
 import {
-	guardUnsavedInput,
-	revealErrors,
-	useSingleFlight,
-	useTakenValue,
-} from "../lib/dialog-form.js";
+	fieldErrors,
+	firstError,
+	serverErrorShown,
+	serverFieldErrors,
+	textValue,
+	type FieldErrors,
+} from "../lib/conform.js";
+import { guardUnsavedInput, useSingleFlight } from "../lib/dialog-form.js";
 import { cn, formatDate } from "../lib/utils.js";
 import { ADMIN_NAV_ICONS } from "./admin-navigation-icons.js";
 import { ArrowNext } from "./ArrowIcons.js";
@@ -118,6 +128,21 @@ function redirectProblems(
 	return problems;
 }
 
+const SOURCE_TAKEN = msg`Another redirect already uses this source path. Enter a different one.`;
+
+/** Terminal statuses (410 Gone / 451) serve a status directly — no destination. */
+function isTerminalType(type: string): boolean {
+	return type === "410" || type === "451";
+}
+
+/** Where a refused save shows: a taken source or the server's field issues on their fields. */
+function saveErrors(error: unknown): FieldErrors | null {
+	if (error instanceof ApiResponseError && error.code === "CONFLICT") {
+		return fieldErrors({ source: SOURCE_TAKEN });
+	}
+	return serverFieldErrors(error, ["source", "destination", "type", "enabled", "groupName"]);
+}
+
 function RedirectFormDialog({
 	open,
 	onClose,
@@ -135,7 +160,6 @@ function RedirectFormDialog({
 	const queryClient = useQueryClient();
 	const isEdit = !!redirect;
 	const formId = useId();
-	const formRef = useRef<HTMLFormElement>(null);
 
 	const [initial] = useState(() => ({
 		source: redirect?.source ?? defaultSource ?? "",
@@ -144,21 +168,6 @@ function RedirectFormDialog({
 		enabled: redirect?.enabled ?? true,
 		groupName: redirect?.groupName ?? "",
 	}));
-	const [source, setSource] = useState(initial.source);
-	const [destination, setDestination] = useState(initial.destination);
-	const [type, setType] = useState(initial.type);
-	const [enabled, setEnabled] = useState(initial.enabled);
-	const [groupName, setGroupName] = useState(initial.groupName);
-	const [submitted, setSubmitted] = useState(false);
-
-	// Terminal statuses (410 Gone / 451) serve a status directly — no destination.
-	const isTerminal = type === "410" || type === "451";
-	const unsaved =
-		source !== initial.source ||
-		destination !== initial.destination ||
-		type !== initial.type ||
-		enabled !== initial.enabled ||
-		groupName !== initial.groupName;
 
 	const createMutation = useMutation({
 		mutationFn: (input: CreateRedirectInput) => createRedirect(input),
@@ -178,59 +187,58 @@ function RedirectFormDialog({
 
 	const mutation = isEdit ? updateMutation : createMutation;
 
-	const trimmedSource = source.trim();
-	const trimmedDestination = destination.trim();
-	const takenSource = useTakenValue(trimmedSource);
-	const problems = redirectProblems(trimmedSource, trimmedDestination, isTerminal);
-	if (takenSource.isTaken) {
-		problems.source = msg`Another redirect already uses this source path. Enter a different one.`;
-	}
-	const errors: Partial<Record<RedirectField, string>> = {};
-	if (submitted) {
-		for (const [field, message] of Object.entries(problems)) {
-			errors[field as RedirectField] = t(message);
-		}
-	}
-	const saveError = mutation.error;
-	const bannerError = getMutationError(takenSource.unlessTaken(saveError));
-
-	const showErrors = (update?: () => void) => {
-		revealErrors(formRef.current, () => {
-			setSubmitted(true);
-			update?.();
-		});
-	};
-
-	const save = useSingleFlight((input: CreateRedirectInput) => {
+	const save = useSingleFlight((input: CreateRedirectInput, show: (error: FieldErrors) => void) => {
 		const onError = (error: Error) => {
-			if (
-				error instanceof ApiResponseError &&
-				error.code === "CONFLICT" &&
-				takenSource.stillHolds(input.source)
-			) {
-				showErrors(() => takenSource.take(input.source, error));
-			}
+			const errors = saveErrors(error);
+			if (errors) show(errors);
 		};
 		return isEdit
 			? updateMutation.mutateAsync(input, { onError })
 			: createMutation.mutateAsync(input, { onError });
 	});
 
-	function handleSubmit(e: React.FormEvent) {
-		e.preventDefault();
-		if (mutation.isPending) return;
-		if (Object.keys(problems).length > 0) {
-			showErrors();
-			return;
-		}
-		save({
-			source: trimmedSource,
-			destination: isTerminal ? "" : trimmedDestination,
-			type: Number(type),
-			enabled,
-			groupName: groupName.trim() || null,
-		});
-	}
+	const { form, fields } = useForm({
+		id: formId,
+		defaultValue: initial,
+		customState: { serverErrorShown },
+		shouldRevalidate: "onInput",
+		onValidate({ payload }) {
+			const source = textValue(payload.source);
+			const destination = textValue(payload.destination);
+			const type = textValue(payload.type) || "301";
+			const terminal = isTerminalType(type);
+			return {
+				error: fieldErrors(redirectProblems(source, destination, terminal)),
+				value: {
+					source,
+					destination: terminal ? "" : destination,
+					type: Number(type),
+					enabled: payload.enabled === "on",
+					groupName: textValue(payload.groupName) || null,
+				},
+			};
+		},
+		onSubmit(event, { value, update }) {
+			event.preventDefault();
+			if (mutation.isPending) return;
+			// Conform ignores `update` if the form changed while the save ran, so a refusal
+			// for an edited source stays in the banner.
+			save(value, (error) => update({ error }));
+		},
+	});
+	const type = useControl({ defaultValue: fields.type.defaultValue });
+	const enabled = useControl({ defaultChecked: fields.enabled.defaultChecked });
+	const isTerminal = isTerminalType(type.value ?? initial.type);
+	const unsaved = useFormData(
+		form.id,
+		(formData) => isDirty(formData, { defaultValue: initial }) === true,
+		{
+			fallback: false,
+		},
+	);
+
+	// A refusal that didn't land on a field, such as a source edited during the save, shows here.
+	const bannerError = form.customState.serverErrorShown ? null : getMutationError(mutation.error);
 
 	return (
 		<LayerDialog.Root
@@ -248,39 +256,41 @@ function RedirectFormDialog({
 						: t`Use [param] or [...rest] in paths for pattern matching.`}
 				</LayerDialog.Description>
 				<LayerDialog.Body>
-					<form ref={formRef} id={formId} noValidate onSubmit={handleSubmit} className="grid gap-5">
+					<form {...form.props} className="grid gap-5">
 						<Input
+							key={fields.source.key}
 							dir="ltr"
 							label={t`Source path`}
 							placeholder={t`/old-page or /blog/[slug]`}
-							value={source}
-							onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSource(e.target.value)}
+							name={fields.source.name}
+							defaultValue={fields.source.defaultValue}
 							required
-							error={errors.source}
-							aria-invalid={errors.source ? true : undefined}
+							error={firstError(t, fields.source.errors)}
+							aria-invalid={fields.source.ariaInvalid}
 						/>
 
 						{!isTerminal && (
-							<Input
-								dir="ltr"
-								label={t`Destination path`}
-								placeholder={t`/new-page or /articles/[slug]`}
-								value={destination}
-								onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-									setDestination(e.target.value)
-								}
-								required
-								error={errors.destination}
-								aria-invalid={errors.destination ? true : undefined}
-							/>
+							<PreserveBoundary name="destination">
+								<Input
+									key={fields.destination.key}
+									dir="ltr"
+									label={t`Destination path`}
+									placeholder={t`/new-page or /articles/[slug]`}
+									name={fields.destination.name}
+									defaultValue={fields.destination.defaultValue}
+									required
+									error={firstError(t, fields.destination.errors)}
+									aria-invalid={fields.destination.ariaInvalid}
+								/>
+							</PreserveBoundary>
 						)}
 
 						<div className="grid grid-cols-1 items-start gap-5 sm:grid-cols-2 sm:gap-4">
 							<Select
 								label={t`Status code`}
 								className="w-full"
-								value={type}
-								onValueChange={(v) => setType(v ?? "301")}
+								value={type.value ?? initial.type}
+								onValueChange={(v) => type.change(v ?? "301")}
 								items={{
 									"301": t`301 Permanent`,
 									"302": t`302 Temporary`,
@@ -290,16 +300,23 @@ function RedirectFormDialog({
 									"451": t`451 Unavailable for legal reasons`,
 								}}
 							/>
+							<input ref={type.register} name={fields.type.name} hidden />
 
 							<Input
+								key={fields.groupName.key}
 								label={t`Group (optional)`}
 								placeholder={t`e.g. import, blog`}
-								value={groupName}
-								onChange={(e: React.ChangeEvent<HTMLInputElement>) => setGroupName(e.target.value)}
+								name={fields.groupName.name}
+								defaultValue={fields.groupName.defaultValue}
 							/>
 						</div>
 
-						<Switch label={t`Enabled`} checked={enabled} onCheckedChange={setEnabled} />
+						<Switch
+							label={t`Enabled`}
+							checked={enabled.checked ?? initial.enabled}
+							onCheckedChange={(checked) => enabled.change(checked)}
+						/>
+						<input type="checkbox" ref={enabled.register} name={fields.enabled.name} hidden />
 
 						<DialogError message={bannerError} />
 					</form>

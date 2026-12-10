@@ -15,6 +15,8 @@
  * - File upload
  */
 
+import { parseSubmission } from "@conform-to/dom/future";
+
 const STORAGE_PREFIX = "ec-form:";
 const DEBOUNCE_MS = 500;
 
@@ -159,42 +161,25 @@ function toBase64(bytes: Uint8Array): string {
  * @internal
  */
 export async function serializeSubmission(formData: FormData): Promise<string> {
-	let formId = "";
-	const data: Record<string, unknown> = {};
+	// Repeated names (a checkbox group) come back as arrays.
+	const { formId, ...data } = parseSubmission(formData).payload;
 	const files: Record<string, { filename: string; contentType: string; bytes: string }> = {};
-	// Track keys we've seen to detect multi-value fields (checkbox-group)
-	const seen = new Set<string>();
-	for (const [key, val] of formData) {
-		if (typeof val !== "string") {
-			// An empty file input still submits a nameless, zero-byte File
-			if (val.size > 0) {
-				files[key] = {
-					filename: val.name,
-					contentType: val.type || "application/octet-stream",
-					bytes: toBase64(new Uint8Array(await val.arrayBuffer())),
-				};
-			}
-			continue;
-		}
-		if (key === "formId") {
-			formId = val;
-		} else if (key === "_hp" || key === "cf-turnstile-response") {
-			// Include spam fields at top level for server-side checks
-			data[key] = val;
-		} else if (seen.has(key)) {
-			// Multi-value field (checkbox-group) — collect into array
-			const existing = data[key];
-			if (Array.isArray(existing)) {
-				existing.push(val);
-			} else {
-				data[key] = [existing, val];
-			}
-		} else {
-			seen.add(key);
-			data[key] = val;
+	for (const [key, value] of Object.entries(data)) {
+		if (!(value instanceof File)) continue;
+		delete data[key];
+		// An empty file input still submits a nameless, zero-byte File
+		if (value.size > 0) {
+			files[key] = {
+				filename: value.name,
+				contentType: value.type || "application/octet-stream",
+				bytes: toBase64(new Uint8Array(await value.arrayBuffer())),
+			};
 		}
 	}
-	return JSON.stringify(Object.keys(files).length > 0 ? { formId, data, files } : { formId, data });
+	const id = typeof formId === "string" ? formId : "";
+	return JSON.stringify(
+		Object.keys(files).length > 0 ? { formId: id, data, files } : { formId: id, data },
+	);
 }
 
 /** validates that a redirect url uses a safe protocol */
