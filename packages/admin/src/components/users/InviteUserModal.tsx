@@ -1,21 +1,27 @@
 import { Input, LayerDialog, Select } from "@cloudflare/kumo";
+import {
+	isDirty,
+	parseSubmission,
+	report,
+	type Submission,
+	useControl,
+	useForm,
+	useFormData,
+} from "@conform-to/react/future";
 import type { MessageDescriptor } from "@lingui/core";
 import { msg } from "@lingui/core/macro";
 import { useLingui } from "@lingui/react/macro";
 import * as React from "react";
 
 import { ApiResponseError } from "../../lib/api/client.js";
-import {
-	focusFirstInvalid,
-	guardUnsavedInput,
-	revealErrors,
-	useValueAtFailure,
-} from "../../lib/dialog-form.js";
+import { fieldErrors, firstError, serverErrorShown, textValue } from "../../lib/conform.js";
+import { guardUnsavedInput } from "../../lib/dialog-form.js";
 import { DialogError, getMutationError } from "../DialogError.js";
 import { HelpLabel } from "../FieldHelpLabel.js";
 import { useRolesConfig } from "./useRolesConfig.js";
 
 const DEFAULT_ROLE = 30; // Author
+const DEFAULT_VALUE = { email: "", role: String(DEFAULT_ROLE) };
 
 /** The address check the server applies to an invite (Zod's `z.email()`). */
 const EMAIL_PATTERN =
@@ -28,6 +34,8 @@ function emailProblem(email: string): MessageDescriptor | undefined {
 	}
 	return undefined;
 }
+
+const EMAIL_TAKEN = msg`Another user already uses this email address. Enter a different one.`;
 
 function isUserExists(error: unknown): boolean {
 	return error instanceof ApiResponseError && error.code === "USER_EXISTS";
@@ -57,46 +65,72 @@ export function InviteUserModal({
 }: InviteUserModalProps) {
 	const { t } = useLingui();
 	const { roles, roleLabels } = useRolesConfig();
-	const [email, setEmail] = React.useState("");
-	const [role, setRole] = React.useState(DEFAULT_ROLE);
 	const [copied, setCopied] = React.useState(false);
 	const [copyError, setCopyError] = React.useState(false);
-	const [submitted, setSubmitted] = React.useState(false);
-	const [sentEmail, setSentEmail] = React.useState<string | null>(null);
+	const [formKey, setFormKey] = React.useState(0);
 	const formId = React.useId();
-	const formRef = React.useRef<HTMLFormElement>(null);
+	/** The submission the parent's `error` answers. */
+	const sentRef = React.useRef<Submission | null>(null);
 
 	const copyTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
 	// Reset form when modal opens
 	React.useEffect(() => {
 		if (open) {
-			setEmail("");
-			setRole(DEFAULT_ROLE);
 			setCopied(false);
 			setCopyError(false);
-			setSubmitted(false);
-			setSentEmail(null);
+			setFormKey((key) => key + 1);
 		}
 	}, [open]);
 
-	const trimmedEmail = email.trim();
-	// The address typed and the one sent, as they stood when the answer came back. A new
-	// submit replaces `sentEmail` a moment before the old error clears, so both are kept.
-	const failure = useValueAtFailure(error, { email: trimmedEmail, sent: sentEmail });
-	// An address edited while the request ran isn't the one refused, so its refusal stays in the banner.
-	const refusedOnField = isUserExists(error) && !!failure && failure.email === failure.sent;
-	const emailTaken = refusedOnField && failure?.sent === trimmedEmail;
-	const problem = emailTaken
-		? msg`Another user already uses this email address. Enter a different one.`
-		: emailProblem(trimmedEmail);
-	const emailError = submitted && problem ? t(problem) : undefined;
-	const requestError = refusedOnField ? null : getMutationError(error);
+	// The parent owns the request, so its refusal arrives as a prop; only a new `error` is a
+	// new answer. A refusal for an address edited during the request isn't the field's.
+	const lastResult = React.useMemo(() => {
+		const sent = sentRef.current;
+		if (!isUserExists(error) || !sent) return null;
+		// Conform 1.21.4 applies a result even when the form changed after it was sent. Its
+		// next release ignores such results itself, and this check can go.
+		const formElement = document.forms.namedItem(formId);
+		if (formElement && isDirty(new FormData(formElement), { defaultValue: sent.payload })) {
+			return null;
+		}
+		return report(sent, { error: fieldErrors({ email: EMAIL_TAKEN }) });
+	}, [error]);
 
-	// Sending disables the action, so focus has left the form by the time the address is refused.
-	React.useEffect(() => {
-		if (refusedOnField) focusFirstInvalid(formRef.current);
-	}, [error, refusedOnField]);
+	const { form, fields } = useForm({
+		id: formId,
+		key: String(formKey),
+		defaultValue: DEFAULT_VALUE,
+		lastResult,
+		customState: { serverErrorShown },
+		shouldRevalidate: "onInput",
+		onValidate({ payload }) {
+			const email = textValue(payload.email);
+			return {
+				error: fieldErrors({ email: emailProblem(email) }),
+				value: { email, role: Number(payload.role) },
+			};
+		},
+		onSubmit(event, { formData, value }) {
+			event.preventDefault();
+			if (isSending) return;
+			sentRef.current = parseSubmission(formData);
+			onInvite(value.email, value.role);
+		},
+	});
+	const role = useControl({ defaultValue: fields.role.defaultValue });
+	const dirty = useFormData(
+		form.id,
+		(formData) => isDirty(formData, { defaultValue: DEFAULT_VALUE }) === true,
+		{
+			fallback: false,
+		},
+	);
+
+	const emailError = firstError(t, fields.email.errors);
+	// A refusal for an address edited during the request isn't the field's, so it stays in the banner.
+	const requestError =
+		isUserExists(error) && form.customState.serverErrorShown ? null : getMutationError(error);
 
 	// Clean up timeout on unmount
 	React.useEffect(() => {
@@ -105,21 +139,8 @@ export function InviteUserModal({
 		};
 	}, []);
 
-	const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
-		e.preventDefault();
-		if (isSending) return;
-		if (problem) {
-			const form = e.currentTarget;
-			revealErrors(form, () => setSubmitted(true));
-			return;
-		}
-		setSubmitted(true);
-		setSentEmail(trimmedEmail);
-		onInvite(trimmedEmail, role);
-	};
-
 	// The invite link can't be shown again, so only Done or Escape may dismiss it.
-	const unsaved = inviteUrl ? true : trimmedEmail !== "" || role !== DEFAULT_ROLE;
+	const unsaved = inviteUrl ? true : dirty;
 
 	const handleCopyUrl = async () => {
 		if (!inviteUrl) return;
@@ -175,15 +196,16 @@ export function InviteUserModal({
 						</div>
 					) : (
 						/* Standard invite form */
-						<form ref={formRef} id={formId} noValidate onSubmit={handleSubmit}>
+						<form {...form.props}>
 							<div className="grid gap-5">
 								{/* Email */}
 								<Input
+									key={fields.email.key}
 									dir="ltr"
 									label={t`Email address`}
 									type="email"
-									value={email}
-									onChange={(e) => setEmail(e.target.value)}
+									name={fields.email.name}
+									defaultValue={fields.email.defaultValue}
 									placeholder={t`colleague@example.com`}
 									required
 									autoComplete="off"
@@ -202,8 +224,8 @@ export function InviteUserModal({
 									}
 									aria-label={t`Role`}
 									className="w-full"
-									value={role.toString()}
-									onValueChange={(v) => v !== null && setRole(parseInt(v, 10))}
+									value={role.value ?? DEFAULT_VALUE.role}
+									onValueChange={(v) => v !== null && role.change(v)}
 									items={roleLabels}
 								>
 									{roles.map((r) => (
@@ -215,6 +237,7 @@ export function InviteUserModal({
 										</Select.Option>
 									))}
 								</Select>
+								<input ref={role.register} name={fields.role.name} hidden />
 
 								<DialogError message={requestError} />
 							</div>
